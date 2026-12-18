@@ -5,8 +5,14 @@ avec le vrai gain par billet et le nombre de gagnants de chaque rang, le prochai
 
 Sources :
  1. API officielle de 台灣彩券 (api.taiwanlottery.com). Depuis le 02/12/2026 elle répond 403 hors de Taïwan.
- 2. Secours : lotto.auzonet.com (numéros + gagnants + gains de chaque rang), numéros recoupés avec
-    pilio.idv.tw. Si les deux sites ne donnent pas les mêmes numéros pour une même date : erreur, rien n'est écrit.
+ 2. Secours (18/12/2026 : auzonet est passé derrière Cloudflare, 403 pour les robots) — trois sites, chacun
+    facultatif, il en faut au moins un :
+      a. lotto.auzonet.com : numéros + gagnants + gains de chaque rang (2 mois) ;
+      b. lotto.ctbcbank.com/result_all.htm (中國信託, la banque qui exploite 台灣彩券) : le DERNIER tirage de chaque
+         jeu avec son numéro de tirage, ses gagnants et ses gains ;
+      c. pilio.idv.tw : numéros + jackpot annoncé. Sert de recoupement, et donne seul les numéros d'un tirage
+         que ni a ni b n'ont (gains = null, l'app attend ; numéro de tirage = le précédent + 1).
+    Si deux sites ne donnent pas les mêmes numéros pour une même date : erreur, rien n'est écrit.
 Les tirages déjà publiés dans tw_results.json sont gardés (fusion), jamais réécrits par la source de secours."""
 import html, json, os, re, sys, urllib.request
 from datetime import date, timedelta
@@ -121,6 +127,40 @@ def auzonet(key, months=2):
     assert out, f"{key}: aucun tirage chez auzonet"
     return out
 
+# ---------- 2b. Secours : 中國信託 (dernier tirage de chaque jeu, avec les gains) ----------
+CTBC_NAME = {"superlotto638": "威力彩", "lotto649": "大樂透"}
+CTBC_RANKS = ["頭獎", "貳獎", "參獎", "肆獎", "伍獎", "陸獎", "柒獎", "捌獎", "玖獎", "普獎"]
+_ctbc_page = []
+
+def ctbc(key):
+    """Le dernier tirage du jeu d'après lotto.ctbcbank.com (même ordre des rangs que l'API officielle)."""
+    if not _ctbc_page: _ctbc_page.append(text(re.sub(rb"<!--.*?-->", b" ", fetch("https://lotto.ctbcbank.com/result_all.htm"), flags=re.S)))
+    t = _ctbc_page[0]
+    tiers = [k for k, _ in GAMES[key][6]]
+    g = re.search(r"遊 戲 " + CTBC_NAME[key] + r" 期 別 第 (\d{9}) 期 開獎日期 民國 (\d{2,3}) 年 (\d{1,2}) 月 (\d{1,2}) 日"
+                  r".*?大小順序排列： ((?:\d{2} ){6})(?:第2區|特別號)： (\d{2}) .*?開出順序排列： ((?:\d{2} ){6})"
+                  r".*?每注中獎獎金 (.*?) 註：", t)
+    assert g, f"{key}: page 中國信託 illisible"
+    period = int(g.group(1))
+    day = f"{int(g.group(2)) + 1911:04d}-{int(g.group(3)):02d}-{int(g.group(4)):02d}"
+    main, bonus = [int(v) for v in g.group(5).split()], [int(g.group(6))]
+    assert main == sorted(int(v) for v in g.group(7).split()), (key, day, "ordre de tirage / ordre croissant différents")
+    check(key, main, bonus, (key, day))
+    names = CTBC_RANKS[:len(tiers) - 1] + ["普獎"]
+    table = g.group(8)
+    pos = [table.find(n + " ") for n in names]
+    assert all(p >= 0 for p in pos) and pos == sorted(pos), (key, day, "rangs 中國信託 inattendus", pos)
+    winners, payouts = {}, {}
+    for i, k in enumerate(tiers):
+        seg = table[pos[i]:pos[i + 1] if i + 1 < len(pos) else len(table)]
+        nums = [int(v.replace(",", "")) for v in seg.split() if re.fullmatch(r"[\d,]+", v)]
+        assert len(nums) >= 3, (key, day, k, seg)          # total du rang, [report], gagnants, gain par billet
+        winners[k] = nums[-2]
+        payouts[k] = nums[-1] if nums[-2] > 0 and nums[-1] > 0 else None
+    published = sum(winners.values()) > 0
+    return {"date": day, "draw": period, "numbers": main, "bonus": bonus,
+            "payouts": payouts if published else None, "winners": winners if published else None}
+
 PIL = re.compile(r"(\d{2})/(\d{2}) (\d{2})\(.\) ((?:\d{2}, ){5}\d{2}) (\d{2})")
 
 def pilio(key):
@@ -138,22 +178,43 @@ def next_day(last, weekdays):
     while d.weekday() not in weekdays: d += timedelta(days=1)
     return d.isoformat()
 
+def next_period(prev, prev_day, day):
+    """Numéro du tirage suivant : +1, et retour à 001 au changement d'année (115000101 → 116000001)."""
+    return prev + 1 if day[:4] == prev_day[:4] else (int(day[:4]) - 1911) * 1000000 + 1
+
 def backup(key, old):
     """Tirages de secours fusionnés avec ceux déjà publiés ; renvoie (tirages, prochain)."""
-    new = auzonet(key)
+    new, used = {}, []
+    try:
+        new = auzonet(key); used.append(f"auzonet {len(new)}")
+    except Exception as e:
+        print(f"{key}: auzonet indisponible :", e, file=sys.stderr)
+    try:
+        c = ctbc(key); used.append("中國信託 1")
+        a = new.get(c["draw"])
+        if a: assert (a["numbers"], a["bonus"], a["date"]) == (c["numbers"], c["bonus"], c["date"]), f"{key} {c['date']}: auzonet ≠ 中國信託"
+        if not a or (not a.get("winners") and c.get("winners")): new[c["draw"]] = c
+    except AssertionError: raise
+    except Exception as e:
+        print(f"{key}: 中國信託 indisponible :", e, file=sys.stderr)
     rows, jackpot = {}, None
     try:
-        rows, jackpot = pilio(key)
+        rows, jackpot = pilio(key); used.append(f"pilio {len(rows)}")
     except Exception as e:
-        print(f"{key}: contrôle pilio indisponible :", e, file=sys.stderr)
+        print(f"{key}: pilio indisponible :", e, file=sys.stderr)
+    assert new or rows, f"{key}: aucune source de secours ne répond"
     seen = 0
     for d in new.values():
         if d["date"] in rows:
-            assert rows[d["date"]] == (d["numbers"], d["bonus"]), f"{key} {d['date']}: auzonet {d['numbers']}+{d['bonus']} ≠ pilio {rows[d['date']]}"
+            assert rows[d["date"]] == (d["numbers"], d["bonus"]), f"{key} {d['date']}: {d['numbers']}+{d['bonus']} ≠ pilio {rows[d['date']]}"
             seen += 1
-    print(f"{key}: secours auzonet {len(new)} tirages, {seen} recoupés avec pilio", file=sys.stderr)
+    print(f"{key}: secours {', '.join(used)} ; {seen} tirages recoupés avec pilio", file=sys.stderr)
     merged = {d["draw"]: d for d in old}
     for p, d in new.items():
+        # un tirage publié d'après pilio seul (numéro de tirage calculé, sans gains) cède sa place au tirage complet
+        for q in [q for q, c in merged.items() if c["date"] == d["date"] and q != p and not c.get("winners")]:
+            assert (merged[q]["numbers"], merged[q]["bonus"]) == (d["numbers"], d["bonus"]), f"{key} {d['date']}: désaccord avec le tirage déjà publié"
+            del merged[q]
         cur = merged.get(p)
         if cur is None:
             # un tirage jamais publié : on exige le recoupement si pilio a répondu
@@ -162,6 +223,18 @@ def backup(key, old):
         else:
             assert (cur["numbers"], cur["bonus"], cur["date"]) == (d["numbers"], d["bonus"], d["date"]), f"{key} {p}: désaccord avec le tirage déjà publié"
             if not cur.get("winners") and d.get("winners"): merged[p] = d      # gains publiés après coup
+    # tirages que seul pilio connaît (plus récents que tout le reste) : numéros seuls, gains à venir
+    if merged:
+        top = max(merged.values(), key=lambda d: (d["date"], d["draw"]))
+        for day in sorted(rows):
+            if day <= top["date"]: continue
+            assert date.fromisoformat(day).weekday() in GAMES[key][9] and day <= date.today().isoformat(), f"{key} {day}: date pilio inattendue"
+            main, bonus = rows[day]
+            check(key, main, bonus, (key, day))
+            assert main == sorted(main), (key, day)
+            p = next_period(top["draw"], top["date"], day)
+            top = merged[p] = {"date": day, "draw": p, "numbers": main, "bonus": bonus, "payouts": None, "winners": None}
+            print(f"{key}: {day} publié d'après pilio seul (tirage {p}, gains à venir)", file=sys.stderr)
     last = max(d["date"] for d in merged.values())
     # le jackpot annoncé par pilio ne vaut que si sa page montre bien le dernier tirage
     ok = bool(rows) and max(rows) == last
